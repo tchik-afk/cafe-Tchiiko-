@@ -1,0 +1,33 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Super Admin</title><link rel="stylesheet" href="style.css"></head><body><header id="head"><h1>Super Admin</h1></header><main id="app"></main>
+<script type="module">
+import {db,auth,$,esc,doc,getDoc,getDocs,collection,updateDoc,writeBatch,Timestamp,signInWithEmailAndPassword,onAuthStateChanged} from "./common.js";
+const app=$("#app");
+const MENU=[["c1","Café noir","Café",10],["c2","Café au lait","Café",12],["b1","Jus d’orange","Boissons",18],["s1","Panini poulet","Snack",30],["r2","Tajine poulet","Resto",55]].map(([id,name,cat,price])=>({id,name,cat,price,on:true}));
+const next=(from,plan)=>{const d=new Date(Math.max(Date.now(),from));d.setMonth(d.getMonth()+(plan==="yearly"?12:1));return Timestamp.fromDate(d);};
+async function show(){
+  const subs=await getDocs(collection(db,"subscriptions"));
+  const rows=await Promise.all(subs.docs.map(async s=>({id:s.id,...s.data(),r:(await getDoc(doc(db,"restaurants",s.id))).data()})));
+  app.innerHTML=`<h2>Nouveau client</h2><input id="id" placeholder="identifiant (ex: tchiiko)"><input id="nm" placeholder="Nom"><input id="em" placeholder="Email du responsable"><select id="pl"><option value="monthly">Mensuel</option><option value="yearly">Annuel</option></select> <button id="new">Créer</button><div class="grid">`+
+  rows.map(x=>`<div class="t"><b>${esc(x.r.name)}</b><br>${esc(x.id)} · ${esc(x.ownerEmail)}<br>${x.plan==="yearly"?"Annuel":"Mensuel"} · fin ${x.r.expiresAt.toDate().toLocaleDateString("fr")}<br>${x.paid&&x.r.expiresAt.toMillis()>Date.now()?"Payé":"En retard"} · ${x.r.active?"Actif":"Suspendu"}<br><button data-pay="${esc(x.id)}">Paiement reçu (renouveler)</button> <button data-late="${esc(x.id)}">Marquer en retard</button> <button data-tog="${esc(x.id)}">${x.r.active?"Suspendre":"Activer"}</button></div>`).join("")+"</div>";
+  app.onclick=async e=>{try{
+    const {pay,late,tog}=e.target.dataset, x=rows.find(r=>r.id===(pay||late||tog));
+    if(e.target.id==="new"){
+      const id=$("#id").value.trim().toLowerCase(),plan=$("#pl").value;
+      if(!/^[a-z0-9-]+$/.test(id)||rows.some(r=>r.id===id))return alert("Identifiant invalide ou déjà pris");
+      const b=writeBatch(db);
+      b.set(doc(db,"restaurants",id),{name:$("#nm").value,logo:"",currency:"DH",tables:12,menu:MENU,active:true,expiresAt:next(0,plan)});
+      b.set(doc(db,"subscriptions",id),{ownerEmail:$("#em").value.trim().toLowerCase(),plan,paid:true});
+      await b.commit();
+    }else if(!x)return;
+    else if(pay&&confirm("Confirmer le virement ?")){const b=writeBatch(db);b.update(doc(db,"restaurants",pay),{active:true,expiresAt:next(x.r.expiresAt.toMillis(),x.plan)});b.update(doc(db,"subscriptions",pay),{paid:true});await b.commit();}
+    else if(late)await updateDoc(doc(db,"subscriptions",late),{paid:false});
+    else if(tog)await updateDoc(doc(db,"restaurants",tog),{active:!x.r.active});
+    show();
+  }catch(err){alert(err.code||err.message);}};
+}
+onAuthStateChanged(auth,u=>{
+  if(u)return show().catch(()=>app.textContent="Accès refusé.");
+  app.innerHTML=`<input id="em" type="email" placeholder="Email"><input id="pw" type="password" placeholder="Mot de passe"><button id="in">Entrer</button>`;
+  $("#in").onclick=()=>signInWithEmailAndPassword(auth,$("#em").value,$("#pw").value).catch(e=>alert(e.code));
+});
+</script></body></html>

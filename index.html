@@ -1,0 +1,107 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Menu</title><link rel="stylesheet" href="style.css"></head><body><header id="head"><h1>Menu</h1></header><main id="app"></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="module">
+import {db,auth,$,esc,GRACE,doc,getDoc,setDoc,updateDoc,addDoc,collection,query,where,orderBy,onSnapshot,serverTimestamp,writeBatch,signInWithEmailAndPassword,onAuthStateChanged,signOut,EmailAuthProvider,reauthenticateWithCredential} from "./common.js";
+const app=$("#app"), q=new URLSearchParams(location.search);
+const rid=(q.get("restaurant")||"tchiiko").replace(/[^a-z0-9-]/gi,""), table=Number(q.get("table"));
+const ref=doc(db,"restaurants",rid), orders=collection(ref,"orders");
+let R;
+const money=n=>`${n} ${esc(R.currency)}`;
+const head=()=>{$("#head").innerHTML=(/^https:/.test(R.logo)?`<img src="${esc(R.logo)}" alt="">`:"")+`<h1>${esc(R.name)}</h1>`;document.title=R.name;};
+const left=()=>R.expiresAt.toMillis()-Date.now();
+
+function client(){
+  if(!R.active||left()<-GRACE){app.innerHTML="<h2>Commandes indisponibles</h2><p>Abonnement expiré. Commandez auprès du serveur.</p>";return;}
+  const cart={}, menu=R.menu.filter(p=>p.on), total=()=>menu.reduce((s,p)=>s+p.price*(cart[p.id]||0),0);
+  app.innerHTML=(left()<0?"<p>⚠️ Abonnement expiré : la commande en ligne s’arrêtera bientôt.</p>":"")+`<h2>Table ${table}</h2>`+
+  [...new Set(menu.map(p=>p.cat))].map(c=>`<h2>${esc(c)}</h2><div class="menu">`+menu.filter(p=>p.cat===c).map(p=>
+  `<div class="row"><img src="${esc(p.img||`img/${p.id}.jpg`)}" alt="" onerror="this.style.visibility='hidden'"><span class="name">${esc(p.name)}</span><span class="price">${money(p.price)}</span>
+  <div class="qty"><button class="q" data-i="${esc(p.id)}" data-d="-1">−</button><b data-n="${esc(p.id)}">0</b><button class="q" data-i="${esc(p.id)}" data-d="1">+</button></div></div>`).join("")+"</div>").join("")+
+  `<textarea id="note" maxlength="200" placeholder="Remarque"></textarea><p id="msg"></p><footer><b id="tot"></b><button class="cancel" id="no">Annuler la commande</button><button id="go">Commander</button></footer>`;
+  const refresh=()=>{app.querySelectorAll("[data-n]").forEach(e=>e.textContent=cart[e.dataset.n]||0);$("#tot").innerHTML=money(total());$("#go").disabled=!total();};
+  const clear=()=>{for(const k in cart)delete cart[k];$("#note").value="";refresh();};
+  refresh();
+  app.onclick=async e=>{
+    const {i,d}=e.target.dataset, msg=$("#msg");
+    if(i){cart[i]=Math.min(30,Math.max(0,(cart[i]||0)+Number(d)));refresh();}
+    if(e.target.id==="no"){clear();msg.textContent="Commande annulée.";}
+    if(e.target.id==="go"){
+      if(!navigator.onLine){msg.textContent="❌ Pas de connexion.";return;}
+      e.target.disabled=true;$("#no").disabled=true;msg.textContent="Envoi…";
+      try{
+        await addDoc(orders,{restaurantId:rid,tableNumber:table,status:"pending",createdAt:serverTimestamp(),note:$("#note").value,
+          total:total(),items:menu.filter(p=>cart[p.id]).map(p=>({id:p.id,name:p.name,price:p.price,qty:cart[p.id]}))});
+        clear();msg.textContent="✅ Commande envoyée. Merci !";
+      }catch(err){console.error(err);msg.textContent="❌ Non envoyée. Appelez le serveur.";refresh();}
+      $("#no").disabled=false;
+    }
+  };
+}
+
+const NEXT={pending:["preparing","Préparer"],preparing:["ready","Prête"],ready:["completed","Terminer"],completed:["archived","Archiver"]};
+let docs=[],stop,day,unlocked=false,tab="orders";
+const price=i=>R.menu.find(p=>p.id===i.id)?.price??(Number(i.price)||0);
+const sum=o=>(o.items||[]).reduce((s,i)=>s+price(i)*(Number(i.qty)||0),0);
+function listen(){ // commandes du jour seulement : chaque jour commence vide
+  stop?.(); const start=new Date();start.setHours(0,0,0,0);day=start.toDateString();
+  stop=onSnapshot(query(orders,where("createdAt",">=",start),orderBy("createdAt","desc")),s=>{docs=s.docs;if(tab==="orders")show();},e=>app.textContent="Erreur : "+e.code);
+}
+setInterval(()=>{if(stop&&day!==new Date().toDateString())listen();if(stop&&left()<0)location.reload();},60000);
+
+function show(){
+  let body="";
+  if(tab==="orders")body=`<p><button data-a="end">Clôturer la journée</button></p><div class="grid">`+docs.map(d=>{
+    const o=d.data({serverTimestamps:"estimate"}),n=NEXT[o.status];if(!n)return"";
+    const t=o.createdAt.toDate();
+    return `<div class="t">Table <b class="n">${Number(o.tableNumber)}</b><br>${t.toLocaleDateString("fr")} ${t.toTimeString().slice(0,5)}<br>${(o.items||[]).map(i=>`${Number(i.qty)} × ${esc(R.menu.find(p=>p.id===i.id)?.name??i.name)}<br>`).join("")}<i>${esc(o.note)}</i><br><b>${money(sum(o))}</b><br><button data-id="${d.id}" data-s="${n[0]}">${n[1]}</button></div>`;}).join("")+"</div>";
+  if(tab==="stats"){
+    const list=docs.map(d=>d.data()).filter(o=>o.status!=="cancelled");
+    body=unlocked?`<div class="grid"><div class="t">طلبات اليوم<br><b class="n">${list.length}</b></div><div class="t">مجموع اليوم<br><b class="n">${money(list.reduce((s,o)=>s+sum(o),0))}</b></div></div>`
+    :`<input id="pw" type="password" placeholder="Mot de passe"><input id="pin" type="password" placeholder="PIN (premier usage : choisissez-le)"><button data-a="unlock">Afficher</button>`;
+  }
+  if(tab==="menu")body=["name","logo","currency","tables"].map(k=>`<label>${{name:"Nom",logo:"Logo (lien https)",currency:"Devise",tables:"Nombre de tables"}[k]}<input id="${k}" value="${esc(R[k])}"></label>`).join("")+
+    `<h2>Produits (nom, catégorie, prix, actif)</h2><div id="list">${R.menu.map(line).join("")}</div><button data-a="add">Ajouter</button> <button data-a="save">Enregistrer</button>`;
+  if(tab==="qr")body=`<div class="grid" id="qrs"></div>`;
+  app.innerHTML=`<p class="noprint">${[["orders","Commandes"],["stats","Compteur"],["menu","Menu"],["qr","QR"]].map(([k,l])=>`<button data-tab="${k}">${l}</button>`).join(" ")} <button data-a="out">Sortir</button></p>`+body;
+  if(tab==="qr")for(let n=1;n<=R.tables;n++){const d=document.createElement("div");d.className="qr";d.innerHTML=`<h2>Table ${n}</h2><div></div>`;$("#qrs").append(d);new QRCode(d.lastChild,{text:`${location.origin}/?restaurant=${rid}&table=${n}`,width:170,height:170});}
+}
+const line=p=>`<div class="edit" data-p="${esc(p.id)}"><input value="${esc(p.name)}"><input value="${esc(p.cat)}"><input type="number" min="0" value="${Number(p.price)}"><input type="checkbox" ${p.on?"checked":""}></div>`;
+
+async function action(e){
+  const {tab:t,id,s,a}=e.target.dataset;
+  if(t){tab=t;unlocked=false;show();}
+  if(id)await updateDoc(doc(orders,id),{status:s});
+  if(a==="out")await signOut(auth);
+  if(a==="end"&&confirm("Archiver toutes les commandes du jour ?")){const b=writeBatch(db);docs.filter(d=>d.data().status!=="archived").slice(0,500).forEach(d=>b.update(d.ref,{status:"archived"}));await b.commit();}
+  if(a==="add")$("#list").insertAdjacentHTML("beforeend",line({id:"p"+Date.now(),name:"",cat:"",price:0,on:true}));
+  if(a==="save"){
+    const menu=[...document.querySelectorAll(".edit")].map(r=>{const [n,c,p,on]=r.querySelectorAll("input");return{...R.menu.find(x=>x.id===r.dataset.p),id:r.dataset.p,name:n.value.trim(),cat:c.value.trim(),price:Number(p.value),on:on.checked};}).filter(p=>p.name);
+    const data={name:$("#name").value,logo:$("#logo").value,currency:$("#currency").value,tables:Math.min(100,Number($("#tables").value)||1),menu};
+    await updateDoc(ref,data);Object.assign(R,data);head();show();alert("Enregistré");
+  }
+  if(a==="unlock"){
+    await reauthenticateWithCredential(auth.currentUser,EmailAuthProvider.credential(auth.currentUser.email,$("#pw").value));
+    const pref=doc(ref,"private","settings"),saved=(await getDoc(pref)).data()?.pin,pin=$("#pin").value;
+    if(pin.length<4||(saved&&saved!==pin))return alert("PIN incorrect (4 caractères minimum)");
+    if(!saved)await setDoc(pref,{pin});
+    unlocked=true;show();
+  }
+}
+function admin(){
+  app.onclick=e=>action(e).catch(err=>alert("Erreur : "+err.code));
+  onAuthStateChanged(auth,u=>{
+    stop?.();stop=null;unlocked=false;
+    if(u&&left()<0){app.innerHTML="<h2>Abonnement expiré</h2><p>Veuillez renouveler par virement pour réactiver votre espace.</p>";return;}
+    if(u){show();return listen();}
+    app.innerHTML=`<h2>Espace personnel</h2><input id="em" type="email" placeholder="Email"><input id="pw" type="password" placeholder="Mot de passe"><button id="in">Se connecter</button>`;
+    $("#in").onclick=()=>signInWithEmailAndPassword(auth,$("#em").value,$("#pw").value).catch(e=>alert(e.code));
+  });
+}
+const snap=await getDoc(ref);
+if(!snap.exists())app.textContent="Restaurant introuvable.";
+else{R=snap.data();head();
+  if(Number.isInteger(table)&&table>=1&&table<=R.tables)client();
+  else if(location.hash==="#admin")admin();
+  else app.innerHTML="<h2>Scannez le QR code de votre table</h2>";}
+addEventListener("hashchange",()=>location.reload());
+</script></body></html>
